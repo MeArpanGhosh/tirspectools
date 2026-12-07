@@ -130,7 +130,10 @@ def Manual_InspectObj_subrout(PC):
     """Task 2: Inspect object frames and classify dither positions."""
     directories = LoadDirectories(PC, CONF=True)
     mode = "a" if PC.TODO == "P" else "j"
-    print(f"Press '{mode}' on target and then 'q' to accept; press 'q' alone to discard.")
+    if mode == "j":
+        print("Press 'j' on trace to inspect spatial/radial profile, then 'q' to accept; press 'd' to discard.")
+    else:
+        print("Press 'a' on target, then 'q' to accept; press 'd' to discard.")
 
     for night in directories:
         night_out = os.path.join(PC.MOTHERDIR, PC.OUTDIR, night)
@@ -149,7 +152,12 @@ def Manual_InspectObj_subrout(PC):
                 if not line.strip():
                     continue
                 img = line.split()[0]
-                res = interactive_imexam(os.path.join(night, img), mode=mode, title=f"{night}/{img}")
+                res = interactive_imexam(
+                    os.path.join(night, img),
+                    mode=mode,
+                    title=f"{night}/{img} | '{mode}' mark, 'q' accept, 'd' discard",
+                    require_mark_for_q=True,
+                )
                 if not res:
                     print(f"Discarding {night}/{img}")
                     discarded += 1
