@@ -555,178 +555,181 @@ def measure_star_2d(data, x0, y0, box=21):
     return xc, yc, float(fwhm), float(ellip), float(pa), peak, sky
 
 
-def measure_spec_1d(data, x0, y0, half_w=15, return_profile=False):
-    """Pure-Python equivalent of IRAF imexam 'j' (1D Gaussian fit along spatial axis)."""
+def measure_spec_1d(data, x0, y0, half_w=22, return_profile=False):
+    """
+    Pure-Python equivalent of IRAF imexam 'j' (1D Gaussian fit along spatial axis).
+    When return_profile=True, also returns a dict with spatial & radial profile arrays.
+    """
     ny, nx = data.shape
     y_i = int(np.clip(round(y0), 0, ny - 1))
-    x1, x2 = max(0, int(round(x0)) - half_w), min(nx, int(round(x0)) + half_w + 1)
-
-    def _gauss(x, a, c, s, b):
-        return a * np.exp(-0.5 * ((x - c) / s) ** 2) + b
-
-    if x2 - x1 < 5:
-        xc, fwhm, sky, peak = float(x0), 4.0, 0.0, 0.0
-        xs = np.arange(x1, x2, dtype=float)
-        ys = np.nanmedian(data[max(0, y_i - 3):min(ny, y_i + 4), x1:x2], axis=0) if x2 > x1 else np.array([], dtype=float)
-        fit = np.full_like(xs, sky, dtype=float)
-        if return_profile:
-            return {"xs": xs, "ys": ys, "fit": fit, "xc": xc, "fwhm": fwhm, "sky": sky, "peak": peak}
-        return xc, fwhm
-
+    x1 = max(0, int(round(x0)) - half_w)
+    x2 = min(nx, int(round(x0)) + half_w + 1)
     xs = np.arange(x1, x2, dtype=float)
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", RuntimeWarning)
         ys = np.nanmedian(data[max(0, y_i - 3):min(ny, y_i + 4), x1:x2], axis=0)
-    ok = np.isfinite(ys)
-    if np.count_nonzero(ok) < 5:
-        sky = float(np.nanmedian(ys[ok])) if np.any(ok) else 0.0
-        peak = float(np.nanmax(ys[ok]) - sky) if np.any(ok) else 0.0
-        xc, fwhm = float(x0), 4.0
-        fit = _gauss(xs, max(peak, 0.0), xc, fwhm / 2.3548, sky)
-        if return_profile:
-            return {"xs": xs, "ys": ys, "fit": fit, "xc": xc, "fwhm": fwhm, "sky": sky, "peak": peak}
-        return xc, fwhm
 
-    xs_ok, ys_ok = xs[ok], ys[ok]
-    bkg0 = float(np.percentile(ys_ok, 20))
-    amp0 = max(1e-3, float(np.max(ys_ok) - bkg0))
-    c0 = float(xs_ok[np.argmax(ys_ok)])
+    def gauss(x, a, c, s, b):
+        return a * np.exp(-0.5 * ((x - c) / s) ** 2) + b
+
+    finite = np.isfinite(ys)
+    if np.sum(finite) < 5:
+        prof = {
+            "xs": xs,
+            "ys": ys,
+            "fit": np.full_like(xs, np.nan),
+            "xc": float(x0),
+            "y_row": y_i,
+            "fwhm": 4.0,
+            "sky": 0.0,
+            "peak": 0.0,
+        }
+        return (float(x0), 4.0, prof) if return_profile else (float(x0), 4.0)
+
+    xf, yf = xs[finite], ys[finite]
+    sky_est = float(np.percentile(yf, 20))
+    peak_est = float(np.max(yf) - sky_est)
+    cen_est = float(xf[np.argmax(yf)])
 
     try:
-        p0 = [amp0, c0, 2.0, bkg0]
+        p0 = [max(peak_est, 1.0), cen_est, 2.5, sky_est]
         bounds = (
-            [0.0, float(x1), 0.5, -np.inf],
+            [-np.inf, float(x1), 0.5, -np.inf],
             [np.inf, float(x2 - 1), float(half_w), np.inf],
         )
-        popt, _ = curve_fit(_gauss, xs_ok, ys_ok, p0=p0, bounds=bounds, maxfev=1500)
-        peak = float(popt[0])
+        popt, _ = curve_fit(gauss, xf, yf, p0=p0, bounds=bounds, maxfev=2000)
         xc = float(popt[1])
-        fwhm = float(popt[2] * 2.3548)
-        sky = float(popt[3])
-        fit = _gauss(xs, peak, xc, float(popt[2]), sky)
+        fwhm = abs(float(popt[2])) * 2.3548
+        fit_ys = gauss(xs, *popt)
+        sky_val = float(popt[3])
+        peak_val = float(popt[0])
     except Exception:
-        xc, fwhm, sky, peak = float(x0), 4.0, bkg0, float(np.max(ys_ok) - bkg0)
-        fit = _gauss(xs, max(peak, 0.0), xc, fwhm / 2.3548, sky)
+        xc, fwhm = cen_est, 4.0
+        fit_ys = np.full_like(xs, np.nan)
+        sky_val, peak_val = sky_est, peak_est
 
     if return_profile:
-        return {"xs": xs, "ys": ys, "fit": fit, "xc": xc, "fwhm": fwhm, "sky": sky, "peak": peak}
+        prof = {
+            "xs": xs,
+            "ys": ys,
+            "fit": fit_ys,
+            "xc": xc,
+            "y_row": y_i,
+            "fwhm": fwhm,
+            "sky": sky_val,
+            "peak": peak_val,
+        }
+        return xc, fwhm, prof
     return xc, fwhm
 
 
-def _show_trace_radial_popup(prof, popup_state=None, title=""):
-    """Display/update 2-panel Spatial Trace Cut and Radial Profile popup for imexam 'j'."""
-    xs = np.asarray(prof["xs"], dtype=np.float64)
-    ys = np.asarray(prof["ys"], dtype=np.float64)
-    fit = np.asarray(prof["fit"], dtype=np.float64)
-    xc = float(prof["xc"])
-    fwhm = float(prof["fwhm"])
-    sky = float(prof["sky"])
-    peak = float(prof["peak"])
-    sigma = max(fwhm / 2.3548, 1e-3)
+def _show_trace_radial_popup(prof, state, image_name):
+    """Open or update the 2-panel Spatial Trace Cut & Radial Profile popup window."""
+    xs = prof["xs"]
+    ys = prof["ys"]
+    fit = prof["fit"]
+    xc = prof["xc"]
+    fwhm = prof["fwhm"]
+    sky = prof["sky"]
 
-    fig = None
-    axes = None
-    if popup_state is not None and popup_state.get("fig") is not None:
-        cand = popup_state["fig"]
-        if plt.fignum_exists(cand.number):
-            fig = cand
-            axes = popup_state["axes"]
+    created = False
+    if state.get("prof_fig") is None or not plt.fignum_exists(state["prof_fig"].number):
+        pfig, (ax_spat, ax_rad) = plt.subplots(1, 2, figsize=(10.5, 4.2))
+        state["prof_fig"] = pfig
+        state["prof_axes"] = (ax_spat, ax_rad)
+        created = True
+    else:
+        pfig = state["prof_fig"]
+        ax_spat, ax_rad = state["prof_axes"]
+        ax_spat.clear()
+        ax_rad.clear()
 
-    if fig is None:
-        fig, axes = plt.subplots(1, 2, figsize=(10.5, 4.2))
-        if popup_state is not None:
-            popup_state["fig"] = fig
-            popup_state["axes"] = axes
+    # Panel 1: Spatial cross-cut (Flux vs X)
+    ax_spat.plot(xs, ys, "ko-", ms=3.5, lw=1.0, label="Spatial Cut (median ±3 rows)")
+    if np.any(np.isfinite(fit)):
+        ax_spat.plot(xs, fit, "r-", lw=1.8, label=f"Gaussian Fit (FWHM={fwhm:.2f} px)")
+    ax_spat.axhline(sky, color="gray", ls=":", lw=1.0, label=f"Sky={sky:.1f}")
+    ax_spat.axvline(xc, color="limegreen", ls="--", lw=1.3, label=f"Centroid Xc={xc:.2f}")
+    ax_spat.set_title(f"Spatial Trace Cut (Y={prof['y_row']})")
+    ax_spat.set_xlabel("X Pixel (Spatial Axis)")
+    ax_spat.set_ylabel("Counts (ADU)")
+    ax_spat.grid(True, alpha=0.25)
+    ax_spat.legend(fontsize=8, loc="best")
 
-    ax_cut, ax_rad = axes
-    ax_cut.clear()
-    ax_rad.clear()
-
-    # Panel 1: Spatial Trace Cut (Flux vs X)
-    ax_cut.plot(xs, ys, "ko-", ms=3.5, lw=1.0, label="Spatial Cut")
-    if xs.size >= 2:
-        x_dense = np.linspace(xs[0], xs[-1], 200)
-        fit_dense = peak * np.exp(-0.5 * ((x_dense - xc) / sigma) ** 2) + sky
-        ax_cut.plot(x_dense, fit_dense, "r-", lw=1.5, label="Gaussian Fit")
-    elif xs.size == fit.size and xs.size > 0:
-        ax_cut.plot(xs, fit, "r-", lw=1.5, label="Gaussian Fit")
-    ax_cut.axvline(xc, color="lime", ls="--", lw=1.2, label=f"Xc = {xc:.2f}")
-    ax_cut.axhline(sky, color="gray", ls=":", lw=1.0, label=f"Sky = {sky:.1f}")
-    ax_cut.set_title(f"Spatial Trace Cut | FWHM = {fwhm:.2f} px")
-    ax_cut.set_xlabel("Spatial Pixel (X)")
-    ax_cut.set_ylabel("Flux")
-    ax_cut.legend(loc="best", fontsize=8)
-
-    # Panel 2: Radial Profile of Trace (Sky-Subtracted Flux vs |X - Xc|)
-    r = np.abs(xs - xc)
-    flux_sub = ys - sky
-    order = np.argsort(r)
-    ax_rad.plot(r[order], flux_sub[order], "bo", ms=4, alpha=0.85, label="Sky-Subtracted Data")
-    r_max = float(np.max(r)) if r.size else 1.0
-    r_grid = np.linspace(0.0, max(r_max, 1.0), 200)
-    rad_fit = peak * np.exp(-0.5 * (r_grid / sigma) ** 2)
-    ax_rad.plot(r_grid, rad_fit, "r-", lw=1.5, label="Radial Gaussian Fit")
-    hwhm = 0.5 * fwhm
-    ax_rad.axvline(hwhm, color="darkorange", ls="--", lw=1.2, label=f"HWHM = {hwhm:.2f} px")
-    ax_rad.axhline(0.5 * peak, color="darkorange", ls=":", lw=0.9)
-    ax_rad.axhline(0.0, color="gray", ls=":", lw=0.9)
+    # Panel 2: Radial profile (Sky-Subtracted Flux vs |X - Xc|)
+    r_data = np.abs(xs - xc)
+    flux_rad = ys - sky
+    ax_rad.scatter(r_data, flux_rad, c="navy", s=24, alpha=0.85, label="Observed |X - Xc|")
+    if np.any(np.isfinite(fit)):
+        r_smooth = np.linspace(0.0, float(np.max(r_data)), 200)
+        sigma = fwhm / 2.3548
+        rad_fit = prof["peak"] * np.exp(-0.5 * (r_smooth / sigma) ** 2)
+        ax_rad.plot(r_smooth, rad_fit, "r-", lw=1.8, label="Radial Gaussian Fit")
+    ax_rad.axvline(0.5 * fwhm, color="darkorange", ls="--", lw=1.3, label=f"HWHM={0.5 * fwhm:.2f} px")
+    ax_rad.axhline(0.0, color="gray", ls=":", lw=1.0)
     ax_rad.set_title("Radial Profile of Trace")
-    ax_rad.set_xlabel("|X - Xc| (pixels)")
-    ax_rad.set_ylabel("Sky-Subtracted Flux")
-    ax_rad.legend(loc="best", fontsize=8)
+    ax_rad.set_xlabel("Radial Distance |X - Xc| (pixels)")
+    ax_rad.set_ylabel("Sky-Subtracted Counts (ADU)")
+    ax_rad.grid(True, alpha=0.25)
+    ax_rad.legend(fontsize=8, loc="best")
 
-    if title:
-        fig.suptitle(title, fontsize=10)
-    fig.tight_layout()
-    fig.canvas.draw_idle()
-    backend = plt.get_backend().lower()
-    if "agg" not in backend and backend not in ("pdf", "svg", "ps", "cairo"):
-        plt.show(block=False)
-        plt.pause(0.01)
-    return fig, axes
+    pfig.suptitle(
+        f"{image_name} | In image window: press 'q' to ACCEPT, 'd' to DISCARD",
+        fontsize=10,
+        fontweight="bold",
+    )
+    pfig.tight_layout()
+    if created:
+        pfig.show()
+    pfig.canvas.draw()
+    pfig.canvas.flush_events()
 
 
 def interactive_imexam(image_path, mode="a", title="", require_mark_for_q=False):
     """
     Pure-Python interactive Matplotlib replacement for iraf.display + iraf.imexam.
-    Press `mode` ('a', 'j', or 'x') over targets; press 'q' to accept and close;
-    press 'd' to explicitly discard the frame and return [].
+    - Press `mode` ('a', 'j', or 'x') over target(s). In 'j' mode, pops up the 2-panel trace profile.
+    - Press 'q' to accept and close.
+    - Press 'd' to discard/reject and close (returns []).
     """
-    data = np.asarray(fits.getdata(image_path), dtype=np.float64)
-    finite = data[np.isfinite(data)]
+    data = fits.getdata(image_path)
+    finite_vals = data[np.isfinite(data)]
+    fill_val = float(np.median(finite_vals)) if finite_vals.size > 0 else 0.0
+    clean_data = np.where(np.isfinite(data), data, fill_val)
     zscale = ZScaleInterval()
-    vmin, vmax = zscale.get_limits(finite) if finite.size else (0.0, 1.0)
+    vmin, vmax = zscale.get_limits(clean_data)
 
     fig, ax = plt.subplots(figsize=(7, 7))
     ax.imshow(data, origin="lower", cmap="gray", vmin=vmin, vmax=vmax)
-    base_title = title or f"{os.path.basename(image_path)} | Press '{mode}' to mark, 'q' to accept, 'd' to discard"
+    base_title = title or f"{os.path.basename(image_path)} | '{mode}' mark | 'q' accept | 'd' discard"
     ax.set_title(base_title)
 
     results = []
-    popup_state = {"fig": None, "axes": None}
-    discarded = {"flag": False}
+    state = {"prof_fig": None, "prof_axes": None}
+
+    def _close_popup():
+        if state.get("prof_fig") is not None and plt.fignum_exists(state["prof_fig"].number):
+            plt.close(state["prof_fig"])
+            state["prof_fig"] = None
 
     def _close_all():
-        pfig = popup_state.get("fig")
-        if pfig is not None and plt.fignum_exists(pfig.number):
-            plt.close(pfig)
+        _close_popup()
         if plt.fignum_exists(fig.number):
             plt.close(fig)
 
     def on_key(event):
-        if event.key == "q":
-            if require_mark_for_q and not results:
-                msg = f"No '{mode}' mark recorded yet. Press '{mode}' on target before 'q' to accept, or 'd' to discard."
-                print(f"WARNING: {msg}")
-                ax.set_title(f"{base_title} | MARK '{mode}' FIRST or press 'd' to discard", color="red")
-                fig.canvas.draw_idle()
-                return
+        if event.key == "d":
+            results.clear()
+            print("  [d] Discarding frame.")
             _close_all()
             return
-        if event.key == "d":
-            discarded["flag"] = True
-            results.clear()
-            print(f"  [d] Discarding {os.path.basename(image_path)}")
+        if event.key == "q":
+            if require_mark_for_q and not results:
+                msg = f"Mark target with '{mode}' first to accept, or press 'd' to discard!"
+                print(f"  [!] {msg}")
+                ax.set_title(msg, color="red")
+                fig.canvas.draw_idle()
+                return
             _close_all()
             return
         if event.inaxes != ax or event.xdata is None or event.ydata is None:
@@ -737,38 +740,26 @@ def interactive_imexam(image_path, mode="a", title="", require_mark_for_q=False)
                 xc, yc, fwhm, ellip, pa, peak, sky = measure_star_2d(data, x, y)
                 results.append({"x": xc, "y": yc, "fwhm": fwhm, "ellip": ellip, "pa": pa, "peak": peak, "sky": sky})
                 ax.plot(xc, yc, "ro", mfc="none", ms=10)
-                print(f"  [a] x={xc:.2f} y={yc:.2f} fwhm={fwhm:.2f} ellip={ellip:.3f} pa={pa:.1f} peak={peak:.1f} sky={sky:.1f}")
+                print(f"  [a] x={xc:.2f} y={yc:.2f} fwhm={fwhm:.2f} peak={peak:.1f}")
             elif mode == "j":
-                prof = measure_spec_1d(data, x, y, return_profile=True)
-                xc, fwhm = prof["xc"], prof["fwhm"]
+                xc, fwhm, prof = measure_spec_1d(data, x, y, return_profile=True)
                 results.append({"x": xc, "y": y, "fwhm": fwhm})
                 ax.axvline(xc, color="lime", lw=1)
-                print(f"  [j] center_x={xc:.2f} y={y:.2f} fwhm={fwhm:.2f} peak={prof['peak']:.1f} sky={prof['sky']:.1f}")
-                _show_trace_radial_popup(
-                    prof,
-                    popup_state=popup_state,
-                    title=f"{os.path.basename(image_path)} (y={y:.1f})",
-                )
+                print(f"  [j] center_x={xc:.2f} y={y:.2f} fwhm={fwhm:.2f}")
+                _show_trace_radial_popup(prof, state, os.path.basename(image_path))
             elif mode == "x":
                 results.append({"x": x, "y": y})
                 ax.plot(x, y, "cx", ms=8)
-                print(f"  [x] x={x:.2f} y={y:.2f}")
+                print(f"  [x] sky_x={x:.2f} sky_y={y:.2f}")
             ax.set_title(base_title, color="black")
             fig.canvas.draw_idle()
 
-    def on_close(_event):
-        pfig = popup_state.get("fig")
-        if pfig is not None and plt.fignum_exists(pfig.number):
-            plt.close(pfig)
-
-    # Temporarily disable Matplotlib's default 'q' quit binding so require_mark_for_q works reliably
     orig_quit = list(plt.rcParams.get("keymap.quit", []))
     plt.rcParams["keymap.quit"] = [k for k in orig_quit if k not in ("q", "d")]
     try:
         fig.canvas.mpl_connect("key_press_event", on_key)
-        fig.canvas.mpl_connect("close_event", on_close)
+        fig.canvas.mpl_connect("close_event", lambda _evt: _close_popup())
         plt.show()
     finally:
         plt.rcParams["keymap.quit"] = orig_quit
-
-    return [] if discarded["flag"] else results
+    return results
